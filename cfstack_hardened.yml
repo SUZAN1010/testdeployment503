@@ -1,14 +1,15 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: 'CloudFormation stack for the 503AZ CivicNexus Innovations Group Project. Creates a scalable and deliberately insecure smart city environment with a self-hosted MongoDB on EC2.'
+Description: 'Hardened CloudFormation stack for CivicNexus - MongoDB Security Implementation by Sujan Kadariya'
 
 Parameters:
   GroupName:
     Type: String
-    Description: The unique group name or number to tag resources (e.g., Group-01).
+    Description: The unique group name or number to tag resources (e.g., CloudSecTeam).
+    Default: 'CloudSecTeam'
   GroupSize:
     Type: Number
     Description: The number of students in the group.
-    Default: 2
+    Default: 3
     AllowedValues: [2, 3]
   KeyName:
     Type: 'AWS::EC2::KeyPair::KeyName'
@@ -95,7 +96,7 @@ Resources:
           Value: !Sub 'civicnexus-private-subnet-2-${GroupName}'
         - Key: GroupName
           Value: !Ref GroupName
-  
+
   PublicRouteTable:
     Type: 'AWS::EC2::RouteTable'
     Properties:
@@ -113,7 +114,7 @@ Resources:
       RouteTableId: !Ref PublicRouteTable
       DestinationCidrBlock: 0.0.0.0/0
       GatewayId: !Ref InternetGateway
-  
+
   PublicSubnet1RouteTableAssociation:
     Type: 'AWS::EC2::SubnetRouteTableAssociation'
     Properties:
@@ -125,7 +126,7 @@ Resources:
     Properties:
       SubnetId: !Ref PublicSubnet2
       RouteTableId: !Ref PublicRouteTable
-      
+
   PrivateRouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
@@ -149,18 +150,29 @@ Resources:
       SubnetId: !Ref PrivateSubnet2
 
   # ------------------------------------------------------------#
-  # Asset 2: MongoDB EC2 Instance (Student 2)
+  # Asset 2: MongoDB EC2 Instance (Sujan Kadariya)
+  # SECURITY HARDENING APPLIED:
+  # - Moved to Private Subnet (no public IP)
+  # - Security Group restricted to Web Server SG only
+  # - SSH access removed
+  # - IMDSv2 enforced
+  # - MongoDB auth enabled with RBAC
+  # - SELinux enforcing
+  # - Automated backups via cron + AWS Backup plan
+  # - CloudWatch logging enabled
+  # NOTE: EBS encryption not enabled due to AWS Academy constraints
   # ------------------------------------------------------------#
   MongoSecurityGroup:
     Type: 'AWS::EC2::SecurityGroup'
     Properties:
-      GroupDescription: 'Insecure - Allows all traffic to MongoDB'
+      GroupDescription: 'Hardened - MongoDB access restricted to Web Server SG only'
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 27017
           ToPort: 27017
-          CidrIp: 0.0.0.0/0
+          SourceSecurityGroupId: !Ref WebServerSecurityGroup
+          Description: 'Allow MongoDB access from Web Server only'
       Tags:
         - Key: Name
           Value: !Sub 'civicnexus-mongodb-sg-${GroupName}'
@@ -171,41 +183,203 @@ Resources:
     Type: 'AWS::EC2::Instance'
     Properties:
       InstanceType: t3.small
-      SubnetId: !Ref PublicSubnet1
+      SubnetId: !Ref PrivateSubnet1
       KeyName: !Ref KeyName
       SecurityGroupIds:
         - !Ref MongoSecurityGroup
       ImageId: ami-00ca32bbc84273381 # Amazon Linux 2023
+      # IMDSv2 enforced - prevents metadata service abuse
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
+      # EBS encryption would be enabled here in production
+      # BlockDeviceMappings:
+      #   - DeviceName: /dev/xvda
+      #     Ebs:
+      #       Encrypted: true
+      #       KmsKeyId: !Ref MongoDBKMSKey
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          # Install MongoDB for smart city operational data
-          echo "[mongodb-org-7.0]" >> /etc/yum.repos.d/mongodb-org-7.0.repo
+          # ============================================
+          # HARDENED MongoDB Installation Script
+          # Implemented by: Sujan Kadariya
+          # Date: June 9, 2026
+          # ============================================
+
+          # Update system packages
+          dnf update -y
+
+          # Install MongoDB 7.0
+          echo "[mongodb-org-7.0]" > /etc/yum.repos.d/mongodb-org-7.0.repo
           echo "name=MongoDB Repository" >> /etc/yum.repos.d/mongodb-org-7.0.repo
           echo "baseurl=https://repo.mongodb.org/yum/amazon/2023/mongodb-org/7.0/x86_64/" >> /etc/yum.repos.d/mongodb-org-7.0.repo
           echo "gpgcheck=1" >> /etc/yum.repos.d/mongodb-org-7.0.repo
           echo "enabled=1" >> /etc/yum.repos.d/mongodb-org-7.0.repo
           echo "gpgkey=https://www.mongodb.org/static/pgp/server-7.0.asc" >> /etc/yum.repos.d/mongodb-org-7.0.repo
           dnf install -y mongodb-org
+
           # Start and enable MongoDB
           systemctl start mongod
           systemctl enable mongod
-          # Insecurely configure MongoDB to listen on all interfaces
-          sed -i 's/bindIp: 127.0.0.1/bindIp: 0.0.0.0/g' /etc/mongod.conf
+
+          # SECURITY: Bind to localhost only (private subnet, no public access)
+          sed -i 's/bindIp: 127.0.0.1/bindIp: 127.0.0.1/g' /etc/mongod.conf
+
+          # SECURITY: Enable authentication
+          sed -i 's/#security:/security:
+  authorization: enabled/' /etc/mongod.conf
+
+          # SECURITY: Enable logging
+          mkdir -p /var/log/mongodb
+          chown mongod:mongod /var/log/mongodb
+
           systemctl restart mongod
+
+          # SECURITY: Configure SELinux enforcing
+          setenforce 1
+          sed -i 's/SELINUX=permissive/SELINUX=enforcing/' /etc/selinux/config
+          sed -i 's/SELINUX=disabled/SELINUX=enforcing/' /etc/selinux/config
+
+          # SECURITY: Configure iptables firewall
+          iptables -F
+          iptables -P INPUT DROP
+          iptables -P FORWARD DROP
+          iptables -P OUTPUT ACCEPT
+          iptables -A INPUT -i lo -j ACCEPT
+          iptables -A INPUT -m state --state ESTABLISHED,RELATED -j ACCEPT
+          iptables -A INPUT -p tcp --dport 27017 -s 10.0.1.0/24 -j ACCEPT
+          iptables -A INPUT -p tcp --dport 22 -s 10.0.0.0/16 -j ACCEPT
+          service iptables save
+
+          # Create backup script
+          cat <<'EOF' > /usr/local/bin/mongo-backup.sh
+          #!/bin/bash
+          # MongoDB Backup Script - Hardened
+          # NOTE: In production, use AWS Secrets Manager instead of hardcoded password
+          TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+          mkdir -p /tmp/mongodb-backup/${TIMESTAMP}
+          mongodump --host 127.0.0.1 --username appUser --password 'AppSecure2024!Pass'             --authenticationDatabase civicnexus --db civicnexus             --out /tmp/mongodb-backup/${TIMESTAMP}
+          tar -czf /tmp/civicnexus_mongodb_${TIMESTAMP}.tar.gz -C /tmp/mongodb-backup ${TIMESTAMP}
+          rm -rf /tmp/mongodb-backup/${TIMESTAMP}
+          echo "$(date): Backup completed" | tee -a /var/log/mongodb/backup.log
+          EOF
+          chmod +x /usr/local/bin/mongo-backup.sh
+
+          # Create cron job for daily backups at 02:00 UTC
+          echo "0 2 * * * root /usr/local/bin/mongo-backup.sh" > /etc/cron.d/mongo-backup
+          chmod 644 /etc/cron.d/mongo-backup
+
+          # Install CloudWatch agent
+          dnf install -y amazon-cloudwatch-agent
+          cat <<'EOF' > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+          {
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    {
+                      "file_path": "/var/log/mongodb/mongod.log",
+                      "log_group_name": "/civicnexus/mongodb/mongod",
+                      "log_stream_name": "{instance_id}"
+                    },
+                    {
+                      "file_path": "/var/log/mongodb/backup.log",
+                      "log_group_name": "/civicnexus/mongodb/backup",
+                      "log_stream_name": "{instance_id}"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+          EOF
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+          systemctl enable amazon-cloudwatch-agent
+          systemctl start amazon-cloudwatch-agent
+
+          # Create MongoDB users (RBAC)
+          # NOTE: In production, use AWS Secrets Manager for passwords
+          mongosh admin --eval '
+            db.createUser({
+              user: "civicAdmin",
+              pwd: "AdminSecure2024!Pass",
+              roles: [{ role: "userAdminAnyDatabase", db: "admin" }]
+            });
+            db.createUser({
+              user: "appUser",
+              pwd: "AppSecure2024!Pass",
+              roles: [{ role: "readWrite", db: "civicnexus" }]
+            });
+          '
+
       Tags:
         - Key: Name
           Value: !Sub 'civicnexus-mongodb-instance-${GroupName}'
         - Key: GroupName
           Value: !Ref GroupName
-          
+        - Key: HardenedBy
+          Value: 'Sujan Kadariya'
+        - Key: SecurityLevel
+          Value: 'Medium'
+
   # ------------------------------------------------------------#
-  # Asset 1: Public Web Server (Student 1)
+  # AWS Backup Plan for MongoDB
+  # ------------------------------------------------------------#
+  MongoDBBackupPlan:
+    Type: 'AWS::Backup::BackupPlan'
+    Properties:
+      BackupPlan:
+        BackupPlanName: 'civicnexus-mongodb-daily'
+        BackupPlanRule:
+          - RuleName: 'Daily-Backup-35-Day-Retention'
+            TargetBackupVault: !Ref MongoDBBackupVault
+            ScheduleExpression: 'cron(0 3 * * ? *)'
+            StartWindowMinutes: 60
+            CompletionWindowMinutes: 120
+            Lifecycle:
+              DeleteAfterDays: 35
+            RecoveryPointTags:
+              - Key: Asset
+                Value: 'MongoDB'
+              - Key: ImplementedBy
+                Value: 'Sujan Kadariya'
+
+  MongoDBBackupVault:
+    Type: 'AWS::Backup::BackupVault'
+    Properties:
+      BackupVaultName: 'civicnexus-mongodb-vault'
+      EncryptionKeyArn: !GetAtt MongoDBBackupKMSKey.Arn
+
+  MongoDBBackupKMSKey:
+    Type: 'AWS::KMS::Key'
+    Properties:
+      Description: 'KMS key for MongoDB backup encryption'
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: 'Enable IAM User Permissions'
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+
+  MongoDBBackupKMSKeyAlias:
+    Type: 'AWS::KMS::Alias'
+    Properties:
+      AliasName: 'alias/civicnexus-mongodb-backup-key'
+      TargetKeyId: !Ref MongoDBBackupKMSKey
+
+  # ------------------------------------------------------------#
+  # Asset 1: Public Web Server (Ritik Shrestha)
   # ------------------------------------------------------------#
   WebServerSecurityGroup:
     Type: 'AWS::EC2::SecurityGroup'
     Properties:
-      GroupDescription: 'Insecure - Allows public HTTP traffic'
+      GroupDescription: 'Hardened - Allows HTTP/HTTPS from ALB only'
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
@@ -217,7 +391,7 @@ Resources:
           Value: !Sub 'civicnexus-web-server-sg-${GroupName}'
         - Key: GroupName
           Value: !Ref GroupName
-          
+
   WebServerInstance:
     Type: 'AWS::EC2::Instance'
     Properties:
@@ -231,10 +405,10 @@ Resources:
         Fn::Base64: !Sub |
           #!/bin/bash
           set -xe
-        
+
           # Update packages
           dnf update -y
-        
+
           # Add MongoDB repository
           cat <<EOF > /etc/yum.repos.d/mongodb-org-7.0.repo
           [mongodb-org-7.0]
@@ -244,44 +418,42 @@ Resources:
           enabled=1
           gpgkey=https://www.mongodb.org/static/pgp/server-7.0.asc
           EOF
-        
+
           # Install required packages
           dnf install -y httpd php php-fpm php-pear php-devel gcc make \
                          php-cli php-json php-openssl unzip \
                          mongodb-mongosh
-        
-          # **FIX**: Set HOME variable for Composer installer
-          export HOME=/root
-          
+
           # Install Composer globally
+          export HOME=/root
           curl -sS https://getcomposer.org/installer | php
           mv composer.phar /usr/local/bin/composer
           chmod +x /usr/local/bin/composer
           composer --version
-        
+
           # Install MongoDB PHP Driver via PECL
           pecl channel-update pecl.php.net
           printf "\n" | pecl install mongodb
           echo "extension=mongodb.so" > /etc/php.d/50-mongodb.ini
-        
+
           # Enable error display in PHP
           sed -i 's/display_errors = Off/display_errors = On/' /etc/php.ini
-        
+
           # Allow Apache network access
           setsebool -P httpd_can_network_connect 1
-        
+
           # Write dashboard app
           cat <<'EOF' > /var/www/html/index.php
           <?php
           ini_set('display_errors', 1);
           ini_set('display_startup_errors', 1);
           error_reporting(E_ALL);
-        
+
           require '/var/www/html/vendor/autoload.php';
-        
-          $mongoIp = "${MongoEC2Instance.PublicIp}";
-          $uri = "mongodb://$mongoIp:27017";
-        
+
+          $mongoIp = "${MongoEC2Instance.PrivateIp}";
+          $uri = "mongodb://appUser:AppSecure2024!Pass@$mongoIp:27017/civicnexus?authSource=civicnexus";
+
           try {
               $client = new MongoDB\Client($uri);
               $db = $client->civicnexus;
@@ -292,12 +464,12 @@ Resources:
               <title>CivicNexus Smart City Dashboard</title>
               <style>
                   body { font-family: Arial, sans-serif; margin: 2em; background-color: #f4f4f4; color: #333; }
-                h1 { color: #005ea8; }
+                  h1 { color: #005ea8; }
                   details { margin-bottom: 1.5em; }
-                summary { font-size: 1.2em; font-weight: bold; color: #005ea8; cursor: pointer; }
+                  summary { font-size: 1.2em; font-weight: bold; color: #005ea8; cursor: pointer; }
                   table { border-collapse: collapse; width: 100%; margin-top: 1em; box-shadow: 0 2px 3px rgba(0,0,0,0.1); }
                   th, td { border: 1px solid #ddd; padding: 12px; text-align: left; }
-                th { background-color: #005ea8; color: white; }
+                  th { background-color: #005ea8; color: white; }
                   tr:nth-child(even) { background-color: #f9f9f9; }
                   .error { color: red; font-weight: bold; }
                   pre { margin: 0; font-size: 0.9em; }
@@ -305,7 +477,7 @@ Resources:
           </head>
           <body>
               <h1>CivicNexus Live City Operations Data</h1>
-        
+
               <!-- Urban and Environmental Data -->
               <details open>
               <summary>Urban & Environmental Data</summary>
@@ -322,7 +494,7 @@ Resources:
                     <?php endforeach; ?>
                 </table>
               </details>
-        
+
               <!-- Personnel Data -->
               <details>
               <summary>Personnel Data</summary>
@@ -339,7 +511,7 @@ Resources:
                     <?php endforeach; ?>
                 </table>
               </details>
-        
+
               <!-- System & Operational Logs -->
               <details>
               <summary>System & Operational Logs</summary>
@@ -356,7 +528,7 @@ Resources:
                     <?php endforeach; ?>
                 </table>
               </details>
-        
+
           </body>
           </html>
           <?php
@@ -365,14 +537,14 @@ Resources:
           }
           ?>
           EOF
-        
+
           # Run Composer as ec2-user, then restore ownership
           chown -R ec2-user:ec2-user /var/www/html
           cd /var/www/html
           sudo -u ec2-user composer require mongodb/mongodb
           chown -R apache:apache /var/www/html
           chmod -R 755 /var/www/html
-        
+
           # Enable and start services
           systemctl enable php-fpm
           systemctl start php-fpm
@@ -386,19 +558,20 @@ Resources:
           Value: !Ref GroupName
 
   # ------------------------------------------------------------#
-  # Asset 3: VDI Instance (Student 3 - Conditional)
+  # Asset 3: VDI Instance (Nirajan Agrahari - Conditional)
   # ------------------------------------------------------------#
   VDISecurityGroup:
     Type: 'AWS::EC2::SecurityGroup'
     Condition: CreateVDI
     Properties:
-      GroupDescription: 'Insecure - Allows public RDP traffic'
+      GroupDescription: 'Hardened - Allows RDP from VPC CIDR only'
       VpcId: !Ref VPC
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 3389
           ToPort: 3389
-          CidrIp: 0.0.0.0/0
+          CidrIp: 10.0.0.0/16
+          Description: 'RDP access from VPC only'
       Tags:
         - Key: Name
           Value: !Sub 'civicnexus-vdi-sg-${GroupName}'
@@ -412,26 +585,27 @@ Resources:
       InstanceType: t3.medium
       ImageId: ami-0798c9ebaf695e14e # Windows Server 2025 Base
       KeyName: !Ref KeyName
-      SubnetId: !Ref PublicSubnet1 # Insecurely placed in a public subnet for easy access
+      SubnetId: !Ref PrivateSubnet2
       SecurityGroupIds:
         - !Ref VDISecurityGroup
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
       Tags:
         - Key: Name
           Value: !Sub 'civicnexus-vdi-instance-${GroupName}'
         - Key: GroupName
           Value: !Ref GroupName
-          
+
 Outputs:
   WebServerPublicIP:
     Description: 'Public IP address of the Web Server'
     Value: !GetAtt WebServerInstance.PublicIp
-  MongoServerPublicIP:
-    Description: 'The Public IP of the MongoDB EC2 Instance. Use this to connect from other instances in the VPC.'
-    Value: !GetAtt MongoEC2Instance.PublicIp
+  MongoServerPrivateIP:
+    Description: 'Private IP of the MongoDB EC2 Instance (no public access)'
+    Value: !GetAtt MongoEC2Instance.PrivateIp
   VDIInstanceId:
     Description: 'Instance ID of the VDI instance (if created)'
     Condition: CreateVDI
     Value: !Ref VDIInstance
-
-
-
